@@ -76,6 +76,15 @@ pane under the pointer without moving keyboard focus.
 {exc}`~libtmux.exc.LibTmuxException` when the tmux client fails with empty
 stderr. After a failed send, libtmux skips the separate Enter keypress.
 
+#### Listings stay whole on a busy server (#1039)
+
+tmux 3.7 and later can cut a listed object short when the tmux server is starved
+of CPU time. {attr}`~libtmux.Server.sessions` then came back empty, and
+{attr}`~libtmux.Server.windows` and {attr}`~libtmux.Server.panes` raised an error
+that blamed a field separator. libtmux now lists again until every object is
+whole, within the same `timeout`, and logs a warning. If tmux keeps cutting
+objects short, the {exc}`~libtmux.exc.LibTmuxException` names tmux's time limit.
+
 ### Documentation
 
 #### Key lookup, repetition and formats (#1000, #992)
