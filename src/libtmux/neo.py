@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import logging
+import time
 import typing as t
 from collections.abc import Iterable
 
@@ -22,6 +24,8 @@ if t.TYPE_CHECKING:
     ListExtraArgs = Iterable[str] | None
 
     from libtmux.server import Server
+
+logger = logging.getLogger(__name__)
 
 OutputRaw = dict[str, t.Any]
 OutputsRaw = list[OutputRaw]
@@ -1049,56 +1053,105 @@ def parse_output(
     return dict(zip(formats, values, strict=True))
 
 
-def _split_records(stdout: list[str], field_count: int) -> list[str]:
-    """Regroup ``-F`` output into one string per object.
+# tmux 3.7 and later print a row without its remaining fields, and still exit 0,
+# when expanding it takes 100 ms: https://github.com/tmux/tmux/issues/5367
+_ROW_START = f"row{FORMAT_SEPARATOR}"
+_ROW_END = "end"
+"""Literal text around a row's fields. A row without its end was cut short."""
 
-    tmux writes one record per line, but any format value may itself
-    contain a newline -- ``pane_current_path`` for a directory whose
-    name has one -- and that splits the record across output lines.
-    Iterating lines then hands :func:`parse_output` a fragment with too
-    few values, which its strict ``zip`` rejects, so one directory
-    breaks every object on the server rather than the one pane in it.
+_LISTING_END = "libtmux-listing-end"
+"""Line after a listing. A blank last row would otherwise be stripped unseen."""
 
-    Regrouping on the separator is exact rather than merely better: the
-    template from :func:`get_output_format` terminates *every* field
-    with a separator, so one record holds exactly ``field_count`` of
-    them and a newline is never one. Nothing is split on newlines, so a
-    value may contain any number of them, in any position.
+_LISTING_ATTEMPTS = 5
+_LISTING_COPIES = 3
+"""Copies a repeat asks for: a busy server cuts some row in nearly every listing,
+but rarely the same row in all three."""
+
+_MAX_COMMAND_BYTES = 16_000
+"""Just under the size at which the tmux client reports ``command too long``."""
+
+
+def _split_records(listing: str, field_count: int) -> list[str | None]:
+    """Regroup one framed listing into one string per object.
+
+    A format value may itself contain a newline -- ``pane_current_path`` for a
+    directory whose name has one -- so rows are split at :data:`_ROW_START` and
+    never at a newline alone.
+
+    Parameters
+    ----------
+    listing : str
+        Rows as tmux printed them, each after a newline.
+    field_count : int
+        Fields requested for each row.
+
+    Returns
+    -------
+    list[str or None]
+        One string per row, with a separator after every value. ``None`` marks a
+        row tmux cut short.
 
     Raises
     ------
     :exc:`~libtmux.exc.LibTmuxException`
-        If the values do not divide into whole records, which means a
-        value contained the separator itself.
+        If a row holds the wrong number of values without being cut short, which
+        means a value contained the separator itself.
     """
-    blob = "\n".join(stdout)
-    if not blob:
-        return []
+    lead, *rows = listing.split(f"\n{_ROW_START}")
+    records: list[str | None] = [None] * lead.count("\n")
+    counts = [lead.count(FORMAT_SEPARATOR)] if lead.strip("\n") else []
+    for row in rows:
+        # Newlines after the row are rows that were cut to nothing.
+        text = row.rstrip("\n")
+        record = text.removesuffix(_ROW_END)
+        count = record.count(FORMAT_SEPARATOR)
+        whole = text.endswith(f"{FORMAT_SEPARATOR}{_ROW_END}")
+        if count > field_count or (whole and count < field_count):
+            counts.append(count)
+        records.append(record if whole else None)
+        records.extend([None] * (len(row) - len(text)))
 
-    values = blob.split(FORMAT_SEPARATOR)
-    # Every record ends with a separator, so the split always leaves one
-    # trailing empty for the final record.
-    if values and values[-1] == "":
-        values.pop()
-
-    if field_count <= 0 or len(values) % field_count:
+    if counts:
         msg = (
-            f"tmux output could not be parsed: {len(values)} values for "
+            f"tmux output could not be parsed: {counts[0]} values for "
             f"{field_count} fields per record. A format value probably "
             f"contains the field separator ({FORMAT_SEPARATOR!r})."
         )
         raise exc.LibTmuxException(msg)
-
-    records: list[str] = []
-    for start in range(0, len(values), field_count):
-        chunk = values[start : start + field_count]
-        # The newline that terminated the previous record survives the
-        # join glued to this record's first value. It is a delimiter,
-        # not data.
-        if start and chunk[0].startswith("\n"):
-            chunk[0] = chunk[0][1:]
-        records.append(FORMAT_SEPARATOR.join(chunk) + FORMAT_SEPARATOR)
     return records
+
+
+def _merge_listings(
+    listings: list[list[str | None]],
+    fields: tuple[str, ...],
+) -> list[str] | None:
+    """Return every row whole, or ``None`` when *listings* cannot supply that.
+
+    Prefers a listing that is whole by itself. Otherwise takes each row from any
+    copy that has it, provided the copies list the same objects in the same
+    order.
+    """
+    for listing in listings:
+        whole = [record for record in listing if record is not None]
+        if len(whole) == len(listing):
+            return whole
+
+    if len({len(listing) for listing in listings}) != 1:
+        return None
+
+    identity = [
+        index
+        for index, name in enumerate(fields)
+        if name.endswith("_id") or name == "client_name"
+    ]
+    merged: list[str] = []
+    for versions in zip(*listings, strict=True):
+        whole = [record for record in versions if record is not None]
+        values = [record.split(FORMAT_SEPARATOR) for record in whole]
+        if len({tuple(row[index] for index in identity) for row in values}) != 1:
+            return None
+        merged.append(whole[0])
+    return merged
 
 
 def fetch_objs(
@@ -1113,7 +1166,11 @@ def fetch_objs(
     """Fetch a listing of raw data from a tmux command.
 
     Runs a tmux list command (e.g. ``list-sessions``) with the format string
-    from :func:`get_output_format` and parses each line of output into a dict.
+    from :func:`get_output_format` and parses each row of output into a dict.
+
+    tmux 3.7 and later cut a row short when expanding it takes 100 ms, which
+    happens when the tmux server is starved of CPU time. The listing then runs
+    again, several times over in one tmux command, until every row is whole.
 
     Parameters
     ----------
@@ -1141,8 +1198,9 @@ def fetch_objs(
 
         .. versionadded:: 0.57
     timeout : float or None, optional
-        Positive finite seconds to wait for the listing command, or ``None``
-        to wait indefinitely. When omitted, inherits :attr:`Server.timeout`.
+        Positive finite seconds to wait for the listing, repeats included, or
+        ``None`` to wait indefinitely. When omitted, inherits
+        :attr:`Server.timeout`.
 
         .. versionadded:: 0.70.0
 
@@ -1155,9 +1213,10 @@ def fetch_objs(
     Raises
     ------
     :exc:`~libtmux.exc.TmuxCommandTimeout`
-        If the listing command exceeds its timeout.
+        If the listing exceeds its timeout.
     :exc:`~libtmux.exc.LibTmuxException`
-        If the tmux command writes to stderr.
+        If the tmux command writes to stderr, a value contains the field
+        separator, or tmux still cuts rows short after the last repeat.
     TypeError
         When *timeout* is neither ``int``, ``float``, nor ``None``.
     ValueError
@@ -1176,33 +1235,71 @@ def fetch_objs(
     """
     effective_timeout = _resolve_timeout(timeout, server.timeout)
     tmux_version = str(get_version(tmux_bin=server.tmux_bin))
-    _fields, format_string = get_output_format(list_cmd, tmux_version)
+    fields, format_string = get_output_format(list_cmd, tmux_version)
 
-    tmux_cmds: list[str | int] = [
-        *server._socket_args(),
-        list_cmd,
-    ]
+    listing: list[str] = [list_cmd]
 
     if list_extra_args is not None and isinstance(list_extra_args, Iterable):
-        tmux_cmds.extend(list(list_extra_args))
+        listing.extend(list_extra_args)
 
     if filter is not None:
-        tmux_cmds.extend(["-f", str(filter)])
+        listing.extend(["-f", str(filter)])
 
-    tmux_cmds.append(f"-F{format_string}")
+    listing.append(f"-F{_ROW_START}{format_string}{_ROW_END}")
+    listing.extend([";", "display-message", "-p", _LISTING_END])
 
-    proc = tmux_cmd(
-        *tmux_cmds,
-        tmux_bin=server.tmux_bin,
-        timeout=effective_timeout,
+    size = sum(len(arg.encode()) + 1 for arg in listing) + len("; ")
+    copies = max(1, min(_LISTING_COPIES, _MAX_COMMAND_BYTES // size))
+
+    command = listing
+    remaining = effective_timeout
+    started = time.monotonic()
+    for attempt in range(_LISTING_ATTEMPTS):
+        try:
+            proc = tmux_cmd(
+                *server._socket_args(),
+                *command,
+                tmux_bin=server.tmux_bin,
+                timeout=remaining,
+            )
+        except exc.TmuxCommandTimeout as error:
+            if effective_timeout is None:
+                raise
+            # Name the caller's bound, not what an earlier attempt left of it.
+            raise exc.TmuxCommandTimeout(error.argv, effective_timeout) from None
+
+        raise_if_stderr(proc, list_cmd)
+
+        # Text after the last end marker is a listing that may lack rows.
+        *listings, _incomplete = "\n".join(["", *proc.stdout]).split(
+            f"\n{_LISTING_END}",
+        )
+        records = _merge_listings(
+            [_split_records(text, len(fields)) for text in listings],
+            fields,
+        )
+        if records is not None:
+            if attempt:
+                logger.warning(
+                    "tmux cut listing rows short, listing repeated",
+                    extra={"tmux_subcommand": list_cmd},
+                )
+            return [parse_output(record, list_cmd, tmux_version) for record in records]
+
+        # One tmux command describes one moment, so its copies of a listing can
+        # fill each other's cut rows. Separate commands could not.
+        command = [*listing, *[";", *listing] * (copies - 1)]
+        if effective_timeout is not None:
+            remaining = effective_timeout - (time.monotonic() - started)
+            if remaining <= 0:
+                raise exc.TmuxCommandTimeout(proc.cmd, effective_timeout)
+
+    msg = (
+        f"tmux cut {list_cmd} rows short in {_LISTING_ATTEMPTS} attempts. tmux 3.7 "
+        f"and later stop expanding a row's format after 100 ms, and the tmux server "
+        f"was too busy to finish every row in that time."
     )
-
-    raise_if_stderr(proc, list_cmd)
-
-    return [
-        parse_output(record, list_cmd, tmux_version)
-        for record in _split_records(proc.stdout, len(_fields))
-    ]
+    raise exc.LibTmuxException(msg)
 
 
 def _is_target_not_found_error(stderr_text: str) -> bool:
