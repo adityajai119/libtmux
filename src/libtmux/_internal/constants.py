@@ -878,6 +878,10 @@ class Hooks(
         Runs when a window leaves zoom mode. Requires tmux 3.8+.
     window_zoomed : SparseArray[str]
         Runs when a window enters zoom mode. Requires tmux 3.8+.
+    user_hooks : dict[str, SparseArray[str]]
+        User hooks (``set-hook @name ...``). tmux allows any name there, so a
+        hook of this kind has no attribute of its own: the values are kept by
+        the name tmux prints, with ``-`` written as ``_``.
 
     Examples
     --------
@@ -1160,6 +1164,11 @@ class Hooks(
     window_unzoomed: SparseArray[str] = field(default_factory=SparseArray)
     window_zoomed: SparseArray[str] = field(default_factory=SparseArray)
 
+    # User hooks (set-hook @name ...): tmux allows any name there, and a name
+    # beginning with "@" cannot be a dataclass field. Keyed by the name tmux
+    # prints, with "-" written as "_" (the spelling show_hook() looks up).
+    user_hooks: dict[str, SparseArray[str]] = field(default_factory=dict)
+
     @classmethod
     def from_stdout(cls, value: list[str]) -> Hooks:
         """Parse raw tmux hook output into a Hooks instance.
@@ -1170,6 +1179,9 @@ class Hooks(
         2. ``explode_arrays(force_array=True)`` - Extract array indices into SparseArray
         3. ``explode_complex()`` - Handle complex option types
         4. Rename keys: ``session-renamed`` → ``session_renamed``
+
+        A name with no field of its own, such as a user hook (``@deployed``),
+        is kept in ``user_hooks``.
 
         Parameters
         ----------
@@ -1227,8 +1239,33 @@ class Hooks(
 
         assert is_sparse_array_list(output_exploded)
 
-        output_renamed: HookArray = {
-            k.lstrip("%").replace("-", "_"): v for k, v in output_exploded.items()
-        }
+        output_renamed: HookArray = {}
+        user_hooks: dict[str, SparseArray[str]] = {}
+        for k, v in output_exploded.items():
+            name = k.lstrip("%").replace("-", "_")
+            if name in cls.__dataclass_fields__ and name != "user_hooks":
+                output_renamed[name] = v
+            else:
+                user_hooks[name] = v
 
-        return cls(**output_renamed)
+        return cls(**output_renamed, user_hooks=user_hooks)
+
+    def get(self, name: str) -> SparseArray[str] | None:
+        """Return the values of ``name``, a tmux hook or a user hook.
+
+        Parameters
+        ----------
+        name : str
+            Hook name as tmux knows it, e.g. ``session-renamed`` or
+            ``@deployed``.  A hyphen may also be written as an underscore.
+
+        Returns
+        -------
+        SparseArray[str] | None
+            The hook's values, or None when tmux reported no such hook.
+        """
+        attr = name.lstrip("%").replace("-", "_")
+        found: object = getattr(self, attr, None)
+        if isinstance(found, SparseArray):
+            return found
+        return self.user_hooks.get(attr)

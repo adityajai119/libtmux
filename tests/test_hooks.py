@@ -272,6 +272,32 @@ def test_hooks_dataclass(
     ]
 
 
+def test_from_stdout_user_hook() -> None:
+    """A user hook (a name starting with @) is kept and can be looked up.
+
+    tmux accepts any name beginning with @ in set-hook (a format monitor stores
+    its command under one from tmux 3.8). Such a name is no dataclass field, so
+    the values live in Hooks.user_hooks and Hooks.get() finds them there.
+    """
+    hooks = Hooks.from_stdout(
+        [
+            "session-renamed[0] display-message renamed",
+            "@deployed[0] display-message deployed",
+        ]
+    )
+    assert hooks.session_renamed[0] == "display-message renamed"
+    assert hooks.user_hooks["@deployed"][0] == "display-message deployed"
+    assert hooks.get("@deployed") == {0: "display-message deployed"}
+
+    # Asked for by name, tmux prints a user hook without an index.
+    single = Hooks.from_stdout(["@deployed display-message deployed"])
+    assert single.get("@deployed") == {0: "display-message deployed"}
+
+    # A hyphen in the name is written as an underscore, as for tmux's own hooks.
+    hyphen = Hooks.from_stdout(["@my-hook[0] run-shell 'echo hi'"])
+    assert hyphen.get("@my-hook") == {0: "run-shell 'echo hi'"}
+
+
 def test_hooks_mixin(
     server: Server,
 ) -> None:

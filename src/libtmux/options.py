@@ -683,7 +683,7 @@ def explode_arrays(
 
         try:
             matchgroup = re.match(
-                r"(?P<option>[\w-]+)(\[(?P<index>\d+)\])?(?P<inherited>\*)?",
+                r"(?P<option>[\w@-]+)(\[(?P<index>\d+)\])?(?P<inherited>\*)?",
                 key,
             )
             if matchgroup is not None:

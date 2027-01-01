@@ -399,12 +399,12 @@ class HooksMixin(CmdMixin):
         if index_match:
             # Strip the index for attribute lookup
             base_hook_attr = re.sub(r"\[\d+\]$", "", hook_attr)
-            hook_val: object = getattr(hooks, base_hook_attr, None)
+            hook_val: object = hooks.get(base_hook_attr)
             if isinstance(hook_val, SparseArray):
                 return _coerce_hook_value(hook_val.get(int(index_match.group(1))))
             return _coerce_hook_value(hook_val)
 
-        return _coerce_hook_value(getattr(hooks, hook_attr, None))
+        return _coerce_hook_value(hooks.get(hook_attr))
 
     def set_hooks(
         self,
